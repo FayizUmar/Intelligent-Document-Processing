@@ -1,0 +1,29 @@
+# Use a base image with necessary system tools for Tesseract/OCR
+# For simplicity in this PoC, you might stick to slim, but in production, 
+# you'd use an image that includes Tesseract or a robust package like ocrmypdf.
+FROM python:3.11-slim
+# Accept proxy arguments passed from docker-compose
+ARG http_proxy
+ARG https_proxy
+
+# Set the environment variables within the container's environment
+ENV HTTP_PROXY=$http_proxy
+ENV HTTPS_PROXY=$https_proxy
+
+# Install system dependencies for OCR (Tesseract) if you choose the Pytesseract path
+# RUN apt-get update && apt-get install -y tesseract-ocr poppler-utils && rm -rf /var/lib/apt/lists/*
+
+# Set the working directory
+WORKDIR /app
+
+# Install dependencies (including those for file processing)
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+    --trusted-host pypi.org \
+    --trusted-host files.pythonhosted.org
+
+# Copy the application code
+COPY ./worker /app/worker
+COPY ./shared /app/shared
+
+# Command is handled by docker-compose

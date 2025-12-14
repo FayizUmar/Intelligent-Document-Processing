@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+pydantic
+
+sqlalchemy
+psycopg2-binary
+
+celery
+redis
+
+pypdf
+python-multipart
+
+google-genai
+pypdf
+python-dotenv

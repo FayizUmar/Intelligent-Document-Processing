@@ -1,0 +1,79 @@
+
+
+services:
+  # 1. THE MESSAGE BROKER (for Celery)
+  redis:
+    image: redis:7-alpine # Lightweight Redis image
+    ports:
+      - "6379:6379"
+    healthcheck: # Ensures Celery waits for Redis to be ready
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 2. THE DATA STORE (PostgreSQL)
+  db:
+    image: postgres:16-alpine # Lightweight PostgreSQL image
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data/
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${DB_USER}"] # Command to check DB status
+      interval: 5s     # Check every 5 seconds
+      timeout: 5s      # Wait 5 seconds for a response
+      retries: 5       # Try 5 times before failing
+
+  # 3. THE API GATEWAY MICROSERVICE (FastAPI)
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api # Define a separate Dockerfile for the API
+      args:
+        http_proxy: http://gateway.zscaler.net:9400
+        https_proxy: http://gateway.zscaler.net:9400
+    environment:
+      HTTP_PROXY: http://gateway.zscaler.net:9400
+      HTTPS_PROXY: http://gateway.zscaler.net:9400
+    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --reload
+    volumes:
+      - .:/app
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+
+  # 4. THE EXTRACTION WORKER MICROSERVICE (Celery)
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker # Define a separate Dockerfile for the Worker
+      args:
+        http_proxy: http://gateway.zscaler.net:9400
+        https_proxy: http://gateway.zscaler.net:9400
+    
+    environment:
+      HTTP_PROXY: http://gateway.zscaler.net:9400
+      HTTPS_PROXY: http://gateway.zscaler.net:9400
+    # Command to start the Celery worker process
+    command: celery -A worker.celery_app worker --loglevel=info --pool=prefork -c 4 # Use 4 cores
+    volumes:
+      - .:/app
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+
+volumes:
+  postgres_data:
