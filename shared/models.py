@@ -5,7 +5,7 @@ from sqlalchemy.orm import declarative_base
 from datetime import datetime
 from enum import Enum as PyEnum
 from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any
+from typing import List, Optional, Dict, Any
 
 # --- 1. Enumeration for Job Status ---
 class JobStatus(PyEnum):
@@ -72,3 +72,25 @@ class JobStatusResponse(BaseModel):
     class Config:
         use_enum_values = True  # Output enum value as string
         from_attributes = True  # Use ORM mode for serialization
+        
+class LineItem(BaseModel):
+    description: str
+    reimbursed_amount: Optional[float] = Field(None, description="Amount from the 'Amount to be Reimbursed' column.")
+    in_kind_match: Optional[float] = Field(None, description="Amount from the 'In-Kind Match' column.")
+    total: float = Field(description="The total value for this specific row.")
+
+class ExtractedDataSchema(BaseModel):
+    document_type: str = Field(description="Classify the document (e.g., Invoice, Expense Report).")
+    invoice_number: Optional[str] = Field(None, description="The unique reference number (e.g., XX001).")
+    vendor_name: Optional[str] = Field(None, description="The entity issuing the invoice (e.g., SAFVIC).")
+    bill_to: Optional[str] = Field(None, description="The entity being billed (e.g., TMPA/SAFVIC).")
+    
+    # Financial Totals
+    total_reimbursed: float = Field(description="The final total of the 'Amount to be Reimbursed' column.")
+    total_in_kind: float = Field(0.0, description="The final total of the 'In-Kind Match' column.")
+    
+    line_items: List[LineItem] = Field(description="Detailed list of all activity and 'Other' items.")
+    
+    # Intelligent Tasks
+    suggested_gl_account: str = Field(description="The accounting category (e.g., Travel & Meals, Professional Services).")
+    confidence_score: float = Field(description="AI confidence score between 0 and 1.")

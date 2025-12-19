@@ -98,56 +98,36 @@ def extract_text_from_pdf(file_url: str) -> str:
         raise
 
 def run_genai_extraction(raw_text: str) -> dict:
-    """
-    Calls the Gemini LLM with structured output to extract defined invoice data.
-    """
     if not genai_client:
-        # Fallback to mock data if the client failed to initialize
-        print("CRITICAL: GenAI Client not available. Falling back to Mock Extraction.")
-        time.sleep(1) 
-        mock_extracted_data = {
-            "invoice_number": "TI-800-ALPHA",
-            "issue_date": "2025-12-14",
-            "total_amount_due": 1250.75
-        }
-        return ExtractedDataSchema(**mock_extracted_data).model_dump()
+        # (Keep your existing mock fallback here)
+        return {...}
 
-    # --- REAL GEMINI API CALL ---
-    print(f"[{current_task.request.id}] REAL: Running GenAI model (Gemini 2.5 Flash)...")
-    
-    # Define System Instruction for Prompt Engineering
+    # 🌟 EXPANDED SYSTEM INSTRUCTION 🌟
     system_instruction = (
-        "You are an expert document processing agent. Your task is to accurately extract "
-        "the required key fields from the provided invoice text, regardless of the vendor "
-        "or layout. You MUST respond with a valid JSON object that adheres strictly to the "
-        "provided schema."
+        "You are a specialized auditor for reimbursement forms. "
+        "Your task is to extract data from multiple columns: 'Amount to be Reimbursed' and 'In-Kind Match'.\n"
+        "Specifically:\n"
+        "1. Capture Activity items (like Mileage and Meals).\n"
+        "2. Capture 'Other' items (like Laptop and Projector rentals) as line items.\n"
+        "3. Identify the 'Bill To' address and name.\n"
+        "4. Suggest the GL account (e.g., 'Travel & Meals' if mileage is dominant).\n"
+        "Output must be strictly valid JSON matching the schema."
     )
     
-    prompt = f"Extract the data from the following invoice text:\n\n{raw_text}"
+    prompt = f"Analyze and categorize the following document text:\n\n{raw_text}"
 
-    try:
-        # Use the structured output tool to enforce the exact JSON schema
-        response = genai_client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                response_mime_type="application/json",
-                response_schema=ExtractedDataSchema, # Pass the Pydantic model
-            ),
-        )
-        
-        # The response.text is guaranteed to be a valid JSON string
-        json_data = json.loads(response.text)
+    # The API call remains the same because it uses the updated ExtractedDataSchema
+    response = genai_client.models.generate_content(
+        model='gemini-2.5-flash',
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=ExtractedDataSchema, 
+        ),
+    )
 
-        # Final validation (optional, but good practice)
-        validated_data = ExtractedDataSchema(**json_data)
-        
-        return validated_data.model_dump()
-        
-    except Exception as e:
-        # If the API call fails (e.g., rate limit, invalid key during runtime), raise an error
-        raise RuntimeError(f"Gemini API call failed during extraction: {e}")
+    return json.loads(response.text)
 
 # --- 3. THE BOUND CELERY TASK ---
 
