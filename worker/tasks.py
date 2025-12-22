@@ -1,24 +1,23 @@
 # worker/tasks.py
-
 import os
 import json
 import time
-from uuid import uuid4
 from celery import current_task
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from shared.models import Job, JobStatus, ExtractedDataSchema, Base
+from shared.models import Job, JobStatus, ExtractedDataSchema
 from pypdf import PdfReader 
-import requests 
 from google import genai
-from google.genai import types #
-from worker.celery_app import celery_app 
+from google.genai import types 
+from worker.celery_app import celery_app
 
-# --- 1. Database Setup for the Worker ---
+# --- 1. Database Setup ---
 SQLALCHEMY_DATABASE_URL = (
     f"postgresql://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}"
     f"@{os.getenv('DB_HOST')}:{os.getenv('DB_PORT', '5432')}/{os.getenv('DB_NAME')}" 
 )
+engine = create_engine(SQLALCHEMY_DATABASE_URL, pool_pre_ping=True)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def get_worker_session():
     """Returns a fresh DB session for the current task."""
@@ -30,15 +29,12 @@ def get_worker_session():
     finally:
         db.close()
 
-# --- GenAI Client Initialization ---
-# Initialize the Gemini Client once at module level
+# --- 2. GenAI Client Initialization ---
 try:
-    # Client will automatically pick up the GEMINI_API_KEY from the environment
-    genai_client = genai.Client()
+    genai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 except Exception as e:
-    # This provides a clean fallback if the key is missing or invalid at startup
-    print(f"CRITICAL: GenAI Client initialization failed. Using Mock Fallback. Error: {e}")
-    genai_client = None 
+    print(f"CRITICAL: GenAI Client initialization failed: {e}")
+    genai_client = None
 
 # --- 2. Core Worker Utility Functions ---
 
@@ -131,63 +127,168 @@ def run_genai_extraction(raw_text: str) -> dict:
 
 # --- 3. THE BOUND CELERY TASK ---
 
-# (This section remains unchanged as it handles the orchestration, not the business logic)
-@celery_app.task(bind=True, name='process_document')
-def process_document_task(self, job_id: str, file_url: str):
-    """
-    Main task to orchestrate document retrieval, AI extraction, and database updates.
-    """
-    # Use a generator to ensure the database session is opened and closed correctly
-    db_session_gen = get_worker_session()
-    db = next(db_session_gen)
+# --- STAGE 1: Text Extraction ---
+@celery_app.task(name='extract_text')
+def extract_text_task(file_url: str, job_id: str):
+    db = SessionLocal()
+    try:
+        # Update Status to PROCESSING
+        job = db.query(Job).filter(Job.job_id == job_id).first()
+        if job:
+            job.status = JobStatus.PROCESSING
+            db.commit()
+
+        print(f"[{job_id}] Stage 1: Extracting text from PDF...")
+        
+        # NOTE: Using the file path you provided
+        local_path = "worker/Invoice 1.pdf" 
+        
+        reader = PdfReader(local_path)
+        text = ""
+        for page in reader.pages:
+            text += page.extract_text() + "\n"
+        
+        if not text.strip():
+            text = "Empty PDF content fallback."
+
+        return {"raw_text": text, "job_id": job_id}
+    except Exception as e:
+        print(f"Stage 1 Error: {e}")
+        raise e
+    finally:
+        db.close()
+
+# --- STAGE 2: Document Classification ---
+@celery_app.task(name='classify_document')
+def classify_task(input_data: dict):
+    text = input_data["raw_text"]
+    job_id = input_data["job_id"]
+    
+    if not genai_client:
+        input_data["doc_type"] = "Invoice" # Mock fallback
+        return input_data
+
+    print(f"[{job_id}] Stage 2: Classifying document type...")
+
+    prompt = "Classify this document: Invoice, Receipt, or Purchase Order. Return ONLY the word."
     
     try:
-        # Step 1: Set Status to PROCESSING
-        job = db.query(Job).filter(Job.job_id == job_id).first()
-        if not job:
-            # We use the correct DB name and connection, so this shouldn't fail unless the job ID is wrong
-            raise ValueError(f"Job ID {job_id} not found.")
-
-        job.status = JobStatus.PROCESSING
-        db.commit()
-        print(f"[{job_id}] Status set to PROCESSING.")
-
-        # Step 2: Retrieve and Prepare Document
-        raw_text = extract_text_from_pdf(file_url)
-        
-        # Step 3: Run GenAI Extraction (REAL API CALL)
-        # If this fails, the exception is caught below
-        extracted_data = run_genai_extraction(raw_text)
-        
-        # Step 4: Update Status to COMPLETE and Store Result
-        job.status = JobStatus.COMPLETE
-        job.extracted_data = extracted_data
-        db.commit()
-        
-        print(f"[{job_id}] SUCCESS: Data extracted and stored.")
-        
-        return extracted_data
-        
+        response = genai_client.models.generate_content(
+            model='gemini-2.0-flash', 
+            contents=prompt
+        )
+        input_data["doc_type"] = response.text.strip()
+        return input_data
     except Exception as e:
-        # Step 5: Handle Failure and Update Status (including Gemini API failure)
-        error_msg = f"Task failed: {e.__class__.__name__}: {str(e)}"
-        print(f"[{job_id}] FAILURE: {error_msg}")
-        
-        # Use a new session block for failure update just in case the original session was corrupted
-        try:
-            db.rollback() 
-            job.status = JobStatus.FAILED
-            job.error_message = error_msg
-            db.commit()
-        except Exception as rollback_e:
-            print(f"CRITICAL: Failed to update status after primary error: {rollback_e}")
+        print(f"Stage 2 Error: {e}")
+        input_data["doc_type"] = "Invoice" # Resilient fallback
+        return input_data
 
-        # Retry the task if it's a transient failure (like a connection error)
-        raise self.retry(exc=e, countdown=5) 
+# --- STAGE 3: Final Extraction & GL Coding ---
+@celery_app.task(name='extract_structured_data')
+def extraction_task(input_data: dict):
+    text = input_data["raw_text"]
+    doc_type = input_data["doc_type"]
+    job_id = input_data["job_id"]
+    
+    db = SessionLocal()
+    try:
+        print(f"[{job_id}] Stage 3: Extracting {doc_type} data and GL Coding...")
+
+        instruction = (
+            f"You are a specialized auditor. Extract details from this {doc_type}. "
+            "Identify reimbursed amounts, in-kind matches, and provide GL coding."
+        )
         
+        response = genai_client.models.generate_content(
+            model='gemini-2.0-flash',
+            contents=text,
+            config=types.GenerateContentConfig(
+                system_instruction=instruction,
+                response_mime_type="application/json",
+                response_schema=ExtractedDataSchema,
+            ),
+        )
+
+        # Save Final Result
+        job = db.query(Job).filter(Job.job_id == job_id).first()
+        if job:
+            job.extracted_data = json.loads(response.text)
+            job.status = JobStatus.COMPLETE
+            db.commit()
+            print(f"[{job_id}] PIPELINE SUCCESS.")
+
+        return job.extracted_data if job else None
+    
+    except Exception as e:
+        print(f"Stage 3 Error: {e}")
+        job = db.query(Job).filter(Job.job_id == job_id).first()
+        if job:
+            job.status = JobStatus.FAILED
+            db.commit()
+        raise e
     finally:
-        # Ensure the worker's DB session is closed cleanly
-        try:
-            db_session_gen.close()
-        except Exception as close_e:
-            print(f"Error closing DB session: {close_e}")
+        db.close()
+
+
+
+# # (This section remains unchanged as it handles the orchestration, not the business logic)
+# @celery_app.task(bind=True, name='process_document')
+# def process_document_task(self, job_id: str, file_url: str):
+#     """
+#     Main task to orchestrate document retrieval, AI extraction, and database updates.
+#     """
+#     # Use a generator to ensure the database session is opened and closed correctly
+#     db_session_gen = get_worker_session()
+#     db = next(db_session_gen)
+    
+#     try:
+#         # Step 1: Set Status to PROCESSING
+#         job = db.query(Job).filter(Job.job_id == job_id).first()
+#         if not job:
+#             # We use the correct DB name and connection, so this shouldn't fail unless the job ID is wrong
+#             raise ValueError(f"Job ID {job_id} not found.")
+
+#         job.status = JobStatus.PROCESSING
+#         db.commit()
+#         print(f"[{job_id}] Status set to PROCESSING.")
+
+#         # Step 2: Retrieve and Prepare Document
+#         raw_text = extract_text_from_pdf(file_url)
+        
+#         # Step 3: Run GenAI Extraction (REAL API CALL)
+#         # If this fails, the exception is caught below
+#         extracted_data = run_genai_extraction(raw_text)
+        
+#         # Step 4: Update Status to COMPLETE and Store Result
+#         job.status = JobStatus.COMPLETE
+#         job.extracted_data = extracted_data
+#         db.commit()
+        
+#         print(f"[{job_id}] SUCCESS: Data extracted and stored.")
+        
+#         return extracted_data
+        
+#     except Exception as e:
+#         # Step 5: Handle Failure and Update Status (including Gemini API failure)
+#         error_msg = f"Task failed: {e.__class__.__name__}: {str(e)}"
+#         print(f"[{job_id}] FAILURE: {error_msg}")
+        
+#         # Use a new session block for failure update just in case the original session was corrupted
+#         try:
+#             db.rollback() 
+#             job.status = JobStatus.FAILED
+#             job.error_message = error_msg
+#             db.commit()
+#         except Exception as rollback_e:
+#             print(f"CRITICAL: Failed to update status after primary error: {rollback_e}")
+
+#         # Retry the task if it's a transient failure (like a connection error)
+#         raise self.retry(exc=e, countdown=5) 
+        
+#     finally:
+#         # Ensure the worker's DB session is closed cleanly
+#         try:
+#             db_session_gen.close()
+#         except Exception as close_e:
+#             print(f"Error closing DB session: {close_e}")

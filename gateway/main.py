@@ -4,15 +4,15 @@ from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import Annotated
 from uuid import uuid4
-import time
-
-# Import shared models and database utilities
+from fastapi import FastAPI, UploadFile, File, status, Depends
+from celery import chain
+from sqlalchemy.orm import Session
+from worker.tasks import extract_text_task, classify_task, extraction_task
+from shared.models import Job, JobStatus, JobResponse
+from gateway.database import get_db
 from shared.models import Job, JobResponse, JobStatus, JobStatusResponse, JobStatus
 from gateway.database import get_db, create_db_and_tables
-
-# Import the Celery task from the worker directory
-# NOTE: This import works because both API and Worker are in the same volume/repo
-from worker.tasks import process_document_task 
+from worker.tasks import extract_text_task, classify_task, extraction_task
 
 # --- FastAPI App Initialization ---
 app = FastAPI(
@@ -30,27 +30,24 @@ def startup_event():
 # Type alias for Dependency Injection
 DBSession = Annotated[Session, Depends(get_db)]
 
-# --- 2. Endpoint: POST /upload (Delegation) ---
 @app.post("/document/upload", response_model=JobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def upload_document(
     file: UploadFile = File(..., description="The PDF document to process."),
-    db: DBSession = None
+    db: Session = Depends(get_db)
 ):
     """
-    Handles file upload, saves the file URL to Cloud Storage (MOCKED), 
-    and delegates the extraction task to the Celery Worker.
+    Handles file upload and initiates a multi-stage orchestration chain:
+    Text Extraction -> Classification -> Structured Data Extraction.
     """
     
     # 1. Generate a unique Job ID
     job_id = str(uuid4())
     
-    # 2. MOCK: Save File to Cloud Storage
-    # In a real app, you would use 'file.read()' and upload it to S3/GCS using boto3/GCP SDK.
-    # For the PoC, we just print the file info and generate a mock URL.
+    # 2. MOCK: Generate Cloud Storage URL
     mock_file_url = f"s3://idp-poc-bucket/{job_id}/{file.filename}"
-    print(f"[{job_id}] MOCK: File uploaded to {mock_file_url}. MIME Type: {file.content_type}")
+    print(f"[{job_id}] MOCK: File uploaded to {mock_file_url}")
     
-    # 3. Log the Job in the Database (PENDING Status)
+    # 3. Log the Job in the Database (Initial PENDING Status)
     new_job = Job(
         job_id=job_id,
         file_url=mock_file_url,
@@ -60,12 +57,20 @@ async def upload_document(
     db.commit()
     db.refresh(new_job)
     
-    # 4. DELEGATE: Send the task to the Celery Worker
-    # .delay() sends the job_id and file_url to the Redis queue
-    print(f"[{job_id}] Sending task to Celery...")
-    process_document_task.delay(job_id=job_id, file_url=mock_file_url)
+    # 4. 🔗 DEFINE THE ORCHESTRATION CHAIN 🔗
+    # .s() creates a "signature" (a blueprint of the task)
+    # The output of Stage 1 flows into Stage 2, which flows into Stage 3
+    workflow = chain(
+        extract_text_task.s(file_url=mock_file_url, job_id=job_id),
+        classify_task.s(),
+        extraction_task.s()
+    )
     
-    # 5. Return immediate response (HTTP 202 ACCEPTED)
+    # 5. DELEGATE: Execute the chain asynchronously
+    print(f"[{job_id}] Initiating multi-stage pipeline chain...")
+    workflow.apply_async()
+    
+    # 6. Return immediate response (HTTP 202 ACCEPTED)
     return JobResponse(job_id=job_id, status=JobStatus.PENDING)
 
 # --- 3. Endpoint: GET /status/{job_id} (Status Check) ---
